@@ -1,0 +1,74 @@
+name: PowerLR CPU validation (fork)
+
+on:
+  push:
+    branches: [fix/powerlr-zero-decay]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-cpu:
+    if: github.repository == 'JorisViaudQuantAI/Olmo-core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      PYTHONPATH: ./src/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v7
+      - name: Install native CPU dependencies
+        run: |
+          uv pip install --system torch==2.13.0 --torch-backend=cpu
+          uv pip install --system -e ".[dev,beaker]"
+          python -c "from olmo_core.optim import PowerLR; import pytest, torch; print(torch.__version__)"
+      - name: Verify native regression before fix
+        shell: bash
+        run: |
+          mkdir -p /tmp/powerlr-tests
+          code=src/olmo_core/optim/scheduler.py
+          git show 2510b6347c09f4ee93790427deb6aeadf22566c8:"$code" > "$code"
+          trap 'git restore --source=HEAD -- "$code"' EXIT
+          set +e
+          python -m pytest src/test/optim/scheduler_test.py -k test_power_lr_without_linear_decay_tail --junitxml=/tmp/powerlr-tests/red.xml
+          status=$?
+          set -e
+          test "$status" -eq 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("/tmp/powerlr-tests/red.xml").getroot()
+          cases = list(root.iter("testcase"))
+          failed = [case for case in cases if case.find("failure") is not None]
+          assert not list(root.iter("error")), "Setup or collection failure"
+          assert len(cases) == len(failed) == 6
+          for case in failed:
+              assert "test_power_lr_without_linear_decay_tail" in case.attrib["name"]
+              node = case.find("failure")
+              msg = node.attrib.get("message", "") + (node.text or "")
+              assert "ZeroDivisionError" in msg or ("AssertionError" in msg and "nan" in msg.lower()), msg
+          print("Confirmed six native endpoint regression failures")
+          PY
+      - name: Verify fixed native scheduler tests
+        run: python -m pytest src/test/optim/scheduler_test.py --junitxml=/tmp/powerlr-tests/green.xml
+      - name: Style and clean tree
+        run: |
+          python -m isort --check-only src/olmo_core/optim/scheduler.py src/test/optim/scheduler_test.py
+          python -m black --check src/olmo_core/optim/scheduler.py src/test/optim/scheduler_test.py
+          python -m ruff check src/olmo_core/optim/scheduler.py src/test/optim/scheduler_test.py
+          git diff --exit-code
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerlr-native-reports
+          path: /tmp/powerlr-tests/*.xml
+          if-no-files-found: ignore
